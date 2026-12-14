@@ -11,6 +11,7 @@
             --card: #1a1a20;
             --text: #ffffff;
             --gray: #888;
+            --danger: #ff6b6b;
         }
         body {
             font-family: 'Segoe UI', sans-serif;
@@ -23,10 +24,7 @@
             align-items: center;
             min-height: 100vh;
         }
-        .container {
-            width: 100%;
-            max-width: 600px;
-        }
+        .container { width: 100%; max-width: 600px; }
         h1 {
             color: var(--primary);
             text-align: center;
@@ -63,11 +61,13 @@
             border-radius: 6px;
             cursor: pointer;
             transition: 0.3s;
+            white-space: nowrap;
         }
         button:hover { opacity: 0.8; }
-        
+        button:disabled { opacity: 0.4; cursor: not-allowed; }
+
         #result-area { margin-top: 20px; display: none; }
-        
+
         .category {
             background: var(--card);
             margin-bottom: 15px;
@@ -81,29 +81,28 @@
             font-weight: bold;
             color: var(--primary);
         }
-        
-        /* FIXED SPACING ISSUES HERE */
         .row {
             display: flex;
             justify-content: space-between;
-            padding: 12px 15px; /* Increased padding slightly */
+            padding: 12px 15px;
             border-bottom: 1px solid #2a2a35;
             font-size: 14px;
-            gap: 20px; /* Force distance between Key and Value */
+            gap: 20px;
         }
         .row:last-child { border-bottom: none; }
-        
-        .key { 
-            color: var(--gray); 
-            white-space: nowrap; /* Don't let the key wrap */
-            flex-shrink: 0; /* Don't let the key get squashed */
-        }
-        .val { 
-            text-align: right; 
-            font-weight: 500; 
-            word-break: break-word; /* If value is a long link, break it */
+        .key { color: var(--gray); white-space: nowrap; flex-shrink: 0; }
+        .val {
+            text-align: right;
+            font-weight: 500;
+            word-break: break-word;
             color: #ddd;
         }
+        .error-box {
+            background: #2a1414;
+            border-left-color: var(--danger);
+        }
+        .error-box .cat-title { color: var(--danger); }
+        .error-row { color: #ffb3b3; font-size: 13px; }
 
         .loader {
             border: 4px solid #333;
@@ -116,7 +115,6 @@
             display: none;
         }
         @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-        
         .footer { margin-top: 40px; text-align: center; color: var(--gray); font-size: 12px; }
     </style>
 </head>
@@ -124,65 +122,92 @@
 
     <div class="container">
         <h1>Vehicle Info Fetcher</h1>
-        
+
         <div class="search-box">
             <input type="text" id="rcInput" placeholder="Enter RC (e.g., DL8CX1234)">
-            <button onclick="fetchData()">FETCH</button>
+            <button id="fetchBtn" onclick="fetchData()">FETCH</button>
         </div>
 
         <div class="loader" id="loader"></div>
-
         <div id="result-area"></div>
 
-        <div class="footer">
-            Developed By @TEJRX
-        </div>
+        <div class="footer">Developed By @TEJRX</div>
     </div>
 
     <script>
+        function esc(s) {
+            return String(s)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+        }
+
         async function fetchData() {
             const input = document.getElementById('rcInput').value.trim();
             const resultArea = document.getElementById('result-area');
             const loader = document.getElementById('loader');
+            const btn = document.getElementById('fetchBtn');
 
-            if(!input) return alert("Please enter a Vehicle Number");
+            if (!input) return alert("Please enter a Vehicle Number");
 
             resultArea.style.display = 'none';
             resultArea.innerHTML = '';
             loader.style.display = 'block';
+            btn.disabled = true;
 
             try {
-                // CHANGED TO /details=
-                const response = await fetch(`/details=${input}`);
+                const response = await fetch(`/details=${encodeURIComponent(input)}`);
                 const data = await response.json();
 
                 loader.style.display = 'none';
+                btn.disabled = false;
                 resultArea.style.display = 'block';
 
-                if(data.status === "Failed" || data.error) {
-                    resultArea.innerHTML = `<div class='category'><div class='row' style='color:red; justify-content:center;'>${data.message || data.error}</div></div>`;
+                if (data.status === "Failed" || data.error) {
+                    let html = `<div class="category error-box">
+                        <div class="cat-title">${esc(data.status || "Error")}</div>
+                        <div class="row"><span class="val" style="text-align:left;">${esc(data.message || data.error || "No details found")}</span></div>`;
+                    if (Array.isArray(data.errors) && data.errors.length) {
+                        data.errors.forEach(e => {
+                            html += `<div class="row error-row"><span class="key">source</span><span class="val">${esc(e)}</span></div>`;
+                        });
+                    }
+                    html += `</div>`;
+                    resultArea.innerHTML = html;
                     return;
                 }
 
                 for (const [category, details] of Object.entries(data)) {
-                    if (category === "Developer Info") continue; 
+                    if (category === "Developer Info") continue;
+                    if (!details || typeof details !== "object") continue;
 
-                    let catHtml = `<div class="category"><div class="cat-title">${category}</div>`;
-                    
+                    let catHtml = `<div class="category"><div class="cat-title">${esc(category)}</div>`;
                     for (const [key, val] of Object.entries(details)) {
                         catHtml += `
                             <div class="row">
-                                <span class="key">${key}</span>
-                                <span class="val">${val}</span>
+                                <span class="key">${esc(key)}</span>
+                                <span class="val">${esc(val)}</span>
                             </div>`;
                     }
                     catHtml += `</div>`;
                     resultArea.innerHTML += catHtml;
                 }
 
+                if (data["Developer Info"]) {
+                    let devHtml = `<div class="category"><div class="cat-title">Developer Info</div>`;
+                    for (const [k, v] of Object.entries(data["Developer Info"])) {
+                        devHtml += `<div class="row"><span class="key">${esc(k)}</span><span class="val">${esc(v)}</span></div>`;
+                    }
+                    devHtml += `</div>`;
+                    resultArea.innerHTML += devHtml;
+                }
+
             } catch (err) {
                 loader.style.display = 'none';
-                alert("Error fetching data");
+                btn.disabled = false;
+                resultArea.style.display = 'block';
+                resultArea.innerHTML = `<div class="category error-box"><div class="cat-title">Error</div>
+                    <div class="row"><span class="val" style="text-align:left;">Request failed. Try again.</span></div></div>`;
                 console.error(err);
             }
         }
