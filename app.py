@@ -33,14 +33,11 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
 
 
-def _redact(s):
-    return re.sub(r"vahanx", "***", s or "", flags=re.I)
-
-
 # ─────────────────────────────────────────────────────────
 #  FIELD ALIASES  (normalized -> canonical label)
 # ─────────────────────────────────────────────────────────
 ALIASES = {
+    # Owner
     "ownername": "Owner Name", "owner": "Owner Name", "nameofowner": "Owner Name",
     "fathersname": "Father's Name", "fathername": "Father's Name",
     "father": "Father's Name", "fname": "Father's Name",
@@ -53,6 +50,7 @@ ALIASES = {
     "mobilenumber": "Mobile Number", "mobile": "Mobile Number",
     "ownermobile": "Mobile Number",
 
+    # Vehicle
     "modelname": "Model Name", "model": "Model Name",
     "makermodel": "Maker Model", "modalname": "Model Name",
     "maker": "Maker Model", "makerdescription": "Maker Model",
@@ -73,6 +71,7 @@ ALIASES = {
     "manufacturingdate": "Manufacturing Date",
     "vehicletype": "Vehicle Type", "noofcylinders": "No of Cylinders",
 
+    # Registration
     "code": "Code", "rtocode": "RTO Code",
     "registrationnumber": "Registration Number",
     "registrationno": "Registration Number",
@@ -93,6 +92,7 @@ ALIASES = {
     "phonenumber": "RTO Phone Number", "rtophone": "RTO Phone Number",
     "state": "State", "statename": "State",
 
+    # Insurance
     "insurancecompany": "Insurance Company", "insurer": "Insurance Company",
     "insurancecompanyname": "Insurance Company",
     "insuranceupto": "Insurance Upto", "insuranceexpiry": "Insurance Upto",
@@ -102,6 +102,7 @@ ALIASES = {
     "insurancestatus": "Insurance Status",
     "insuranceexpiryin": "Insurance Expiry In",
 
+    # Compliance
     "fitnessupto": "Fitness Upto", "fitnessvalidupto": "Fitness Upto",
     "pucupto": "PUC Upto", "pucvalidupto": "PUC Upto",
     "pucno": "PUC No", "pucnumber": "PUC No",
@@ -148,13 +149,13 @@ CATEGORIES = [
 
 JUNK_VALUE_SUBSTRINGS = (
     "rc details, e-challan", "connect with us", "get the app",
-    "more on", "all rights reserved", "copyright",
+    "more on vahanx", "all rights reserved", "copyright",
     "privacy policy", "terms and conditions", "follow us on",
     "download the app",
 )
 
 JUNK_LABEL_EXACT = {
-    "x", "telegram", "developer", "copyright", "disclaimer",
+    "x", "vahanx", "telegram", "developer", "copyright", "disclaimer",
     "privacy", "terms", "home", "about", "contact", "login", "signup", "menu",
 }
 
@@ -223,6 +224,17 @@ def has_core(fields):
     return any(c in fields for c in CORE_CANONICAL)
 
 
+def is_verified_vehicle_record(fields, requested_rc):
+    """Reject generic page copy and records that do not match the requested RC."""
+    registration = fields.get("Registration Number", "")
+    normalize_rc = lambda value: re.sub(r"[^A-Za-z0-9]", "", str(value)).upper()
+    expected = normalize_rc(requested_rc)
+    actual = normalize_rc(registration)
+    if not expected or actual != expected:
+        return False
+    return sum(1 for key in CORE_CANONICAL if key in fields) >= 2
+
+
 def build_structured(fields):
     structured = {name: {} for name, _ in CATEGORIES}
     placed = set()
@@ -238,7 +250,7 @@ def build_structured(fields):
 
 
 # ─────────────────────────────────────────────────────────
-#  JSON WALKER
+#  JSON WALKER (vahanx __NEXT_DATA__, mParivahan)
 # ─────────────────────────────────────────────────────────
 def _iter_dicts(o):
     if isinstance(o, dict):
@@ -277,7 +289,7 @@ def _fields_from_json(obj):
     return best
 
 
-def _extract_embedded_json(html):
+def _extract_next_data(html):
     if not html or "__NEXT_DATA__" not in html:
         return None
     try:
@@ -318,12 +330,14 @@ def _collect_pairs_from_soup(soup):
 
         val = None
 
+        # 1) next sibling
         sib = el.find_next_sibling()
         if sib is not None and len(sib.find_all(True)) <= 3:
             vt = sib.get_text(" ", strip=True)
             if vt and _norm(vt) != nk and _norm(vt) not in ALIASES:
                 val = vt
 
+        # 2) previous sibling
         if not val:
             prev = el.find_previous_sibling()
             if prev is not None and len(prev.find_all(True)) <= 3:
@@ -331,6 +345,7 @@ def _collect_pairs_from_soup(soup):
                 if vt and _norm(vt) != nk and _norm(vt) not in ALIASES:
                     val = vt
 
+        # 3) sibling <p> inside same parent (vahanx markup)
         if not val:
             par = el.parent
             if par is not None:
@@ -340,6 +355,7 @@ def _collect_pairs_from_soup(soup):
                     if vt and _norm(vt) != nk and _norm(vt) not in ALIASES:
                         val = vt
 
+        # 4) direct children of parent
         if not val and el.parent is not None:
             for ch in el.parent.find_all(
                 ["p", "span", "dd", "td"], recursive=False
@@ -398,56 +414,53 @@ def _looks_blocked(html):
 
 
 # ─────────────────────────────────────────────────────────
-#  PRIMARY SOURCE  (generic labels only)
+#  SOURCE 1: VAHANX (Next.js + HTML fallback)
 # ─────────────────────────────────────────────────────────
-_PRIMARY_HOST = "vahanx.in"
-
-
-def fetch_primary(rc):
+def fetch_vahanx(rc):
     attempts = [
-        f"https://{_PRIMARY_HOST}/rc-search/{rc}",
-        f"https://{_PRIMARY_HOST}/rc-search?rc={rc}",
-        f"https://{_PRIMARY_HOST}/details/{rc}",
+        f"https://vahanx.in/rc-search/{rc}",
+        f"https://vahanx.in/rc-search?rc={rc}",
+        f"https://vahanx.in/details/{rc}",
     ]
     last = "no attempts"
     headers = {
         "User-Agent": UA_MOBILE,
-        "Referer": f"https://{_PRIMARY_HOST}/",
+        "Referer": "https://vahanx.in/",
         "Accept": "text/html,application/xhtml+xml,application/json",
     }
-    for i, url in enumerate(attempts, 1):
+    for url in attempts:
         try:
             r = requests.get(url, headers=headers, timeout=20)
-        except requests.exceptions.RequestException:
-            last = f"attempt {i}: net error"
+        except requests.exceptions.RequestException as e:
+            last = f"{url} → net: {e}"
             continue
 
         if r.status_code != 200:
-            last = f"attempt {i}: HTTP {r.status_code}"
+            last = f"{url} → HTTP {r.status_code}"
             continue
 
         html = r.text or ""
         if _looks_blocked(html):
-            last = f"attempt {i}: blocked"
+            last = f"{url} → blocked (cloudflare)"
             continue
 
-        nd = _extract_embedded_json(html)
+        nd = _extract_next_data(html)
         if nd is not None:
             fields = _fields_from_json(nd)
-            if fields and has_core(fields):
-                return fields, "primary"
+            if fields and is_verified_vehicle_record(fields, rc):
+                return fields, "vahanx(next-data)"
 
         fields = _fields_from_html(html)
-        if fields and has_core(fields):
-            return fields, "primary"
+        if fields and is_verified_vehicle_record(fields, rc):
+            return fields, "vahanx(html)"
 
-        last = f"attempt {i}: page loaded, no vehicle fields"
+        last = f"{url} → no verified vehicle record parsed for requested RC"
 
     return None, last
 
 
 # ─────────────────────────────────────────────────────────
-#  SECONDARY SOURCE A: gov JSON (best-effort)
+#  SOURCE 2A: mParivahan public JSON endpoints (best-effort)
 # ─────────────────────────────────────────────────────────
 MPV_HEADERS = {
     "User-Agent": "okhttp/4.9.3",
@@ -458,7 +471,7 @@ MPV_HEADERS = {
 }
 
 
-def _fetch_mpv(rc):
+def _fetch_mparivahan(rc):
     candidates = [
         ("POST", "https://mparivahan.parivahan.gov.in/mparivahan/api/v1/rc/search",
          {"rcNumber": rc}),
@@ -482,13 +495,13 @@ def _fetch_mpv(rc):
         except Exception:
             continue
         f = _fields_from_json(j)
-        if f and has_core(f):
-            return f, "gov-api"
+        if f and is_verified_vehicle_record(f, rc):
+            return f, "mparivahan"
     return None, None
 
 
 # ─────────────────────────────────────────────────────────
-#  SECONDARY SOURCE B: gov portal JSF + captcha
+#  SOURCE 2B: Parivahan official JSF + captcha (2captcha)
 # ─────────────────────────────────────────────────────────
 def solve_captcha_2captcha(image_bytes, timeout=90):
     key = (
@@ -534,20 +547,21 @@ def solve_captcha_2captcha(image_bytes, timeout=90):
         return None
 
 
-def _fetch_gov_jsf(rc):
+def _fetch_parivahan_jsf(rc):
     base = "https://parivahan.gov.in/rcdlstatus/vahan/rcDlHome.xhtml"
     s = requests.Session()
     s.headers.update({"User-Agent": UA_DESKTOP})
 
     try:
         g = s.get(base, timeout=25)
-    except requests.exceptions.RequestException:
-        return None, "gov-portal unreachable"
+    except requests.exceptions.RequestException as e:
+        return None, f"get fail: {e}"
     if g.status_code != 200:
-        return None, f"gov-portal HTTP {g.status_code}"
+        return None, f"GET HTTP {g.status_code}"
 
     soup = BeautifulSoup(g.text, "html.parser")
 
+    # pick form that has captcha
     form = None
     for f in soup.find_all("form"):
         if (f.find("img", src=re.compile("captcha", re.I))
@@ -558,7 +572,7 @@ def _fetch_gov_jsf(rc):
     if form is None:
         form = soup.find("form")
     if form is None:
-        return None, "gov-portal form missing"
+        return None, "no form"
 
     payload = {}
     rc_field = cap_field = None
@@ -594,26 +608,27 @@ def _fetch_gov_jsf(rc):
             break
 
     if not rc_field or not cap_field or cap_img is None:
-        return None, "gov-portal layout changed"
+        return None, "captcha form layout changed"
 
     img_src = cap_img.get("src") or ""
     if not img_src:
-        return None, "gov-portal captcha missing"
+        return None, "captcha img src missing"
     img_url = img_src if img_src.startswith("http") else urljoin(base, img_src)
 
     try:
         ir = s.get(img_url, timeout=20)
         img_bytes = ir.content
-    except requests.exceptions.RequestException:
-        return None, "gov-portal captcha fetch failed"
+    except requests.exceptions.RequestException as e:
+        return None, f"captcha img fail: {e}"
 
     cap_text = solve_captcha_2captcha(img_bytes)
     if not cap_text:
-        return None, "captcha solver unavailable"
+        return None, "captcha solver key missing/failed (set CAPTCHA_API_KEY)"
 
     payload[rc_field] = rc
     payload[cap_field] = cap_text
 
+    # submit button — prefer one labelled search/submit
     submit_name = None
     fallback_submit = None
     for btn in form.find_all(["button", "input"]):
@@ -642,8 +657,8 @@ def _fetch_gov_jsf(rc):
 
     try:
         p = s.post(post_url, data=payload, timeout=30)
-    except requests.exceptions.RequestException:
-        return None, "gov-portal submit failed"
+    except requests.exceptions.RequestException as e:
+        return None, f"post fail: {e}"
 
     ptxt = (p.text or "").lower()
     if "invalid captcha" in ptxt:
@@ -654,30 +669,30 @@ def _fetch_gov_jsf(rc):
     for k, v in tf.items():
         fields.setdefault(k, v)
 
-    if fields and has_core(fields):
-        return fields, "gov-portal"
-    return None, "no result on gov-portal page"
+    if fields and is_verified_vehicle_record(fields, rc):
+        return fields, "ok"
+    return None, "no result on parivahan page"
 
 
-def fetch_secondary(rc):
+def fetch_parivahan(rc):
     errs = []
     try:
-        f, src = _fetch_mpv(rc)
+        f, src = _fetch_mparivahan(rc)
         if f:
             return f, src
-    except Exception:
-        errs.append("gov-api failed")
+    except Exception as e:
+        errs.append(f"mparivahan: {e}")
 
     try:
-        f, msg = _fetch_gov_jsf(rc)
+        f, msg = _fetch_parivahan_jsf(rc)
         if f:
-            return f, "gov-portal"
+            return f, "parivahan(jsf)"
         if msg:
-            errs.append(msg)
-    except Exception:
-        errs.append("gov-portal failed")
+            errs.append(f"jsf: {msg}")
+    except Exception as e:
+        errs.append(f"jsf: {e}")
 
-    return None, "; ".join(errs) or "secondary sources failed"
+    return None, "; ".join(errs) or "no parivahan source worked"
 
 
 # ─────────────────────────────────────────────────────────
@@ -696,23 +711,23 @@ def get_vehicle_details(rc_number):
     fields = None
     source = None
 
-    f, src = fetch_primary(rc)
+    f, src = fetch_vahanx(rc)
     if f:
         fields, source = f, src
     else:
-        errs.append(f"primary: {src}")
+        errs.append(f"vahanx: {src}")
 
     if not fields:
-        f2, src2 = fetch_secondary(rc)
+        f2, src2 = fetch_parivahan(rc)
         if f2:
             fields, source = f2, src2
         else:
-            errs.append(f"secondary: {src2}")
+            errs.append(f"parivahan: {src2}")
 
     if not fields:
         return {
             "status": "Failed",
-            "message": "Vehicle record nahi mila. RC check karo ya thodi der baad try karo.",
+            "message": "Vehicle record nahi mila ya source blocked hai. RC check karo ya thodi der baad try karo.",
             "errors": errs,
             "Developer Info": credits,
         }
@@ -775,22 +790,22 @@ def debug_route():
     out = {"rc": rc}
     try:
         r = requests.get(
-            f"https://{_PRIMARY_HOST}/rc-search/{rc}",
-            headers={"User-Agent": UA_MOBILE,
-                     "Referer": f"https://{_PRIMARY_HOST}/"},
+            f"https://vahanx.in/rc-search/{rc}",
+            headers={"User-Agent": UA_MOBILE, "Referer": "https://vahanx.in/"},
             timeout=20,
         )
         txt = r.text or ""
-        out["status"] = r.status_code
-        out["len"] = len(txt)
-        out["has_embedded_json"] = "__NEXT_DATA__" in txt
+        out["vahanx_status"] = r.status_code
+        out["vahanx_len"] = len(txt)
+        out["has_next_data"] = "__NEXT_DATA__" in txt
         out["blocked"] = _looks_blocked(txt)
-        out["snippet"] = _redact(txt[:1500])
-        nd = _extract_embedded_json(txt)
+        out["snippet"] = txt[:1500]
+        nd = _extract_next_data(txt)
         if nd is not None:
+            out["next_data_top_keys"] = list(nd.keys())[:20]
             out["parsed_fields"] = _fields_from_json(nd)
     except Exception as e:
-        out["error"] = _redact(str(e))
+        out["vahanx_error"] = str(e)
     return Response(
         json.dumps(out, indent=2, ensure_ascii=False),
         mimetype="application/json",
