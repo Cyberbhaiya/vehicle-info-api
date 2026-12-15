@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 Vehicle Info API — Vercel deployment, clean JSON (no URLs/links).
