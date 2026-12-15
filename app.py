@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Vehicle Info API — Vercel deployment, clean JSON (no URLs/links).
+Vehicle Info API — Vercel deployment, full unmasked support via env auth.
 """
 
 import os
 import re
 import uuid
 import time
+import json
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import requests
@@ -14,17 +15,15 @@ import requests
 app = Flask(__name__)
 CORS(app)
 
-# ---------- Config ----------
 BASE_URL = "https://vahanx.in"
 RC_ENDPOINT = f"{BASE_URL}/api/v1/rc"
 CHALLAN_ENDPOINT = f"{BASE_URL}/api/v1/challan"
 
-CACHE_TTL = 600  # 10 minutes
+CACHE_TTL = 600
 CACHE = {}
 PLATE_REGEX = re.compile(r"^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}$")
 
 
-# ---------- Helpers ----------
 def normalize_plate(plate: str) -> str:
     if not plate:
         return ""
@@ -35,7 +34,7 @@ def is_valid_plate(plate: str) -> bool:
     return bool(PLATE_REGEX.match(plate))
 
 
-def fetch_from_vahanx(endpoint: str, plate: str, lookup_id: str | None = None):
+def build_headers(plate: str, lookup_id: str | None = None) -> dict:
     headers = {
         "accept": "application/json",
         "accept-language": "en",
@@ -51,6 +50,31 @@ def fetch_from_vahanx(endpoint: str, plate: str, lookup_id: str | None = None):
         "sec-fetch-mode": "cors",
         "sec-fetch-dest": "empty",
     }
+
+    # Auth injected from env (captured from APK traffic)
+    auth = os.getenv("VAHANX_AUTH", "").strip()
+    if auth:
+        headers["authorization"] = auth
+
+    cookie = os.getenv("VAHANX_COOKIE", "").strip()
+    if cookie:
+        headers["cookie"] = cookie
+
+    extra_raw = os.getenv("VAHANX_EXTRA_HEADERS", "").strip()
+    if extra_raw:
+        try:
+            extra = json.loads(extra_raw)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    headers[str(k)] = str(v)
+        except Exception:
+            pass
+
+    return headers
+
+
+def fetch_from_vahanx(endpoint: str, plate: str, lookup_id: str | None = None):
+    headers = build_headers(plate, lookup_id)
     try:
         resp = requests.post(
             endpoint,
@@ -84,27 +108,33 @@ def set_cache(plate, data):
     CACHE[plate] = (time.time(), data)
 
 
-# ---------- Clean RC ----------
 def clean_rc(data: dict) -> dict:
     if not data:
         return {}
     return {
         "plate": data.get("plate"),
-        "maker": data.get("maker"),
-        "brand": data.get("brand"),
-        "model": data.get("model"),
         "ownerName": data.get("ownerName"),
         "fatherName": data.get("fatherName"),
         "ownership": data.get("ownership"),
-        "financier": data.get("financier"),
+        "registrationNumber": data.get("plate"),
         "rto": data.get("rto"),
         "rtoName": data.get("rtoName"),
+        "financier": data.get("financier"),
+        "maker": data.get("maker"),
+        "brand": data.get("brand"),
+        "model": data.get("model"),
         "vehicleClass": data.get("vehicleClass"),
         "kind": data.get("kind"),
+        "bodyType": data.get("bodyType"),
         "fuelType": data.get("fuelType"),
         "fuelNorms": data.get("fuelNorms"),
         "engineNo": data.get("engineNo"),
         "chassisNo": data.get("chassisNo"),
+        "colour": data.get("colour"),
+        "cubicCapacity": data.get("cubicCapacity"),
+        "seats": data.get("seats"),
+        "cylinders": data.get("cylinders"),
+        "unladenWeightKg": data.get("unladenWeightKg"),
         "registrationDate": data.get("registrationDate"),
         "vehicleAge": data.get("vehicleAge"),
         "vehicleAgeShort": data.get("vehicleAgeShort"),
@@ -115,19 +145,12 @@ def clean_rc(data: dict) -> dict:
         "insuranceExpired": data.get("insuranceExpired"),
         "insuranceExpiredDays": data.get("insuranceExpiredDays"),
         "status": data.get("status"),
-        "bodyType": data.get("bodyType"),
-        "colour": data.get("colour"),
-        "cubicCapacity": data.get("cubicCapacity"),
-        "seats": data.get("seats"),
-        "cylinders": data.get("cylinders"),
         "blacklisted": data.get("blacklisted"),
-        "unladenWeightKg": data.get("unladenWeightKg"),
         "expiredDocuments": data.get("expiredDocuments"),
         "challanCount": data.get("challanCount"),
     }
 
 
-# ---------- Clean Challan ----------
 def clean_challan(data: dict) -> dict:
     if not data:
         return {}
@@ -151,12 +174,12 @@ def clean_challan(data: dict) -> dict:
     }
 
 
-# ---------- Routes ----------
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
         "service": "Vehicle Info API",
         "status": "ok",
+        "auth_configured": bool(os.getenv("VAHANX_AUTH") or os.getenv("VAHANX_COOKIE") or os.getenv("VAHANX_EXTRA_HEADERS")),
         "endpoints": [
             "GET /api/vehicle/<plate>",
             "GET /api/rc/<plate>",
@@ -241,6 +264,27 @@ def vehicle_post():
     return vehicle_combined(plate)
 
 
+@app.route("/debug/<plate>", methods=["GET"])
+def debug_plate(plate):
+    plate = normalize_plate(plate)
+    lookup_id = str(uuid.uuid4())
+    headers = build_headers(plate, lookup_id)
+    safe_headers = {k: ("***" if k.lower() in ("authorization", "cookie") else v) for k, v in headers.items()}
+    try:
+        r = requests.post(RC_ENDPOINT, json={"reg_number": plate}, headers=headers, timeout=25)
+        body = r.text[:500]
+        status = r.status_code
+    except Exception as e:
+        body = str(e)
+        status = 0
+    return jsonify({
+        "plate": plate,
+        "headers_sent": safe_headers,
+        "status": status,
+        "response_snippet": body,
+    })
+
+
 @app.errorhandler(404)
 def not_found(_):
     return jsonify({"success": False, "error": "endpoint_not_found"}), 404
@@ -251,6 +295,5 @@ def server_error(_):
     return jsonify({"success": False, "error": "internal_server_error"}), 500
 
 
-# ---------- Local dev (Vercel ignores this) ----------
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=True)
